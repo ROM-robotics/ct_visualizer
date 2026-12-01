@@ -47,8 +47,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QPushButton>
 #include <QString>
 #include <QTimer>
@@ -260,7 +260,16 @@ private:
     auto * quest_check = new QCheckBox("USE_QUEST_VR");
     quest_check->setChecked(false);
     auto * refresh_button = new QPushButton("Refresh topic list");
-    auto * buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto * ok_button = new QPushButton("OK");
+    auto * cancel_button = new QPushButton("Cancel");
+
+    // Only an explicit click on OK may confirm: with no default button, a stray Enter
+    // key press (e.g. the one that launched the node) cannot skip the dialog.
+    // (QDialogButtonBox is avoided because it forces the OK button to be the default.)
+    for (auto * button : {refresh_button, ok_button, cancel_button}) {
+      button->setAutoDefault(false);
+      button->setDefault(false);
+    }
 
     auto * form = new QFormLayout;
     form->addRow("Front camera topic:", front_combo);
@@ -269,7 +278,11 @@ private:
     layout->addLayout(form);
     layout->addWidget(quest_check);
     layout->addWidget(refresh_button);
-    layout->addWidget(buttons);
+    auto * button_row = new QHBoxLayout;
+    button_row->addStretch();
+    button_row->addWidget(ok_button);
+    button_row->addWidget(cancel_button);
+    layout->addLayout(button_row);
 
     // Fills both combos from `topics`, preselecting the previous choice when it is
     // still available, otherwise the first topic whose name contains front/back.
@@ -299,8 +312,8 @@ private:
       topics = discoverImageTopicsWithRetry();
       populate(prev_front, prev_back);
     });
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QObject::connect(ok_button, &QPushButton::clicked, &dialog, &QDialog::accept);
+    QObject::connect(cancel_button, &QPushButton::clicked, &dialog, &QDialog::reject);
 
     // Lets Ctrl-C / SIGTERM close the dialog; rclcpp's signal handler alone cannot stop Qt's event loop.
     QTimer shutdown_poll;
