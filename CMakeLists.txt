@@ -17,6 +17,8 @@ find_package(px4_msgs REQUIRED)
 find_package(rom_interfaces REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(cv_bridge REQUIRED)
+find_package(OpenCV REQUIRED)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -44,8 +46,23 @@ ament_target_dependencies(ct_visualizer_trajectory_path_publisher
         tf2_ros
 )
 
+add_executable(ct_visualizer_drone_visualizer
+        ./src/drone_visualizer.cpp
+)
+
+ament_target_dependencies(ct_visualizer_drone_visualizer
+        rclcpp
+        sensor_msgs
+        px4_msgs
+        cv_bridge
+)
+
+target_include_directories(ct_visualizer_drone_visualizer PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(ct_visualizer_drone_visualizer ${OpenCV_LIBS})
+
 install(TARGETS
         ct_visualizer_trajectory_path_publisher
+        ct_visualizer_drone_visualizer
         DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY launch/
