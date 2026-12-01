@@ -38,7 +38,7 @@
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/sensor_gps.hpp>
 #include <px4_msgs/msg/battery_status.hpp>
-#include <px4_msgs/msg/radio_status.hpp>
+#include <px4_msgs/msg/telemetry_status.hpp>
 
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/opencv.hpp>
@@ -58,7 +58,7 @@ using sensor_msgs::msg::Image;
 using px4_msgs::msg::VehicleLocalPosition;
 using px4_msgs::msg::SensorGps;
 using px4_msgs::msg::BatteryStatus;
-using px4_msgs::msg::RadioStatus;
+using px4_msgs::msg::TelemetryStatus;
 
 namespace
 {
@@ -103,9 +103,9 @@ struct TelemetrySnapshot
   double battery_current_a = -1.0;   // negative = invalid in PX4
   double battery_used_mah = -1.0;    // negative = invalid in PX4
 
-  bool have_radio = false;
-  int rssi = 0;
-  int remote_rssi = 0;
+  bool have_link = false;
+  double rx_rate_kbps = 0.0;   // received bytes/s average, in kB/s
+  double msg_loss_pct = 0.0;   // received MAVLink message loss rate
 };
 
 class DroneVisualizer : public rclcpp::Node
@@ -172,12 +172,12 @@ public:
         std::bind(&DroneVisualizer::gpsCallback, this, std::placeholders::_1), telemetry_opts);
 
       battery_sub_ = this->create_subscription<BatteryStatus>(
-        px4_namespace_ + "/fmu/out/battery_status", telemetry_qos,
+        px4_namespace_ + "/fmu/out/battery_status_v1", telemetry_qos,
         std::bind(&DroneVisualizer::batteryCallback, this, std::placeholders::_1), telemetry_opts);
 
-      radio_sub_ = this->create_subscription<RadioStatus>(
-        px4_namespace_ + "/fmu/out/radio_status", telemetry_qos,
-        std::bind(&DroneVisualizer::radioCallback, this, std::placeholders::_1), telemetry_opts);
+      telemetry_status_sub_ = this->create_subscription<TelemetryStatus>(
+        px4_namespace_ + "/fmu/out/telemetry_status", telemetry_qos,
+        std::bind(&DroneVisualizer::telemetryStatusCallback, this, std::placeholders::_1), telemetry_opts);
     }
   }
 
@@ -378,12 +378,12 @@ private:
     telemetry_.have_battery = true;
   }
 
-  void radioCallback(const RadioStatus::SharedPtr msg)
+  void telemetryStatusCallback(const TelemetryStatus::SharedPtr msg)
   {
     std::lock_guard<std::mutex> lock(telemetry_mutex_);
-    telemetry_.rssi = msg->rssi;
-    telemetry_.remote_rssi = msg->remote_rssi;
-    telemetry_.have_radio = true;
+    telemetry_.rx_rate_kbps = msg->rx_rate_avg / 1000.0;
+    telemetry_.msg_loss_pct = msg->rx_message_lost_rate * 100.0;
+    telemetry_.have_link = true;
   }
 
   // ---- Display ---------------------------------------------------------------------------
@@ -540,8 +540,8 @@ private:
     drawOsdText(canvas, t.have_gps ? std::to_string(t.satellites) : na, {85, 120}, big);
 
     // Top-right: radio link quality.
-    drawOsdText(canvas, "RSSI " + (t.have_radio ? std::to_string(t.rssi) : na), {w - 200, 110}, big);
-    drawOsdText(canvas, "RMT  " + (t.have_radio ? std::to_string(t.remote_rssi) : na), {w - 200, 145}, big);
+    drawOsdText(canvas, "RX   " + fixed(t.have_link, t.rx_rate_kbps, 1) + " kB/s", {w - 280, 110}, big);
+    drawOsdText(canvas, "LOSS " + fixed(t.have_link, t.msg_loss_pct, 1) + " %", {w - 280, 145}, big);
 
     // Centre: ground speed with gauge icon.
     drawGaugeIcon(canvas, {w / 2 - 110, h / 2 + 90});
@@ -602,7 +602,7 @@ private:
   rclcpp::Subscription<VehicleLocalPosition>::SharedPtr local_position_sub_;
   rclcpp::Subscription<SensorGps>::SharedPtr gps_sub_;
   rclcpp::Subscription<BatteryStatus>::SharedPtr battery_sub_;
-  rclcpp::Subscription<RadioStatus>::SharedPtr radio_sub_;
+  rclcpp::Subscription<TelemetryStatus>::SharedPtr telemetry_status_sub_;
 
   std::mutex image_mutex_;
   cv::Mat front_image_;
