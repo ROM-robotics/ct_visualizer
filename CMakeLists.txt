@@ -19,6 +19,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(Qt5 REQUIRED COMPONENTS Widgets)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -58,7 +59,7 @@ ament_target_dependencies(ct_visualizer_drone_visualizer
 )
 
 target_include_directories(ct_visualizer_drone_visualizer PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(ct_visualizer_drone_visualizer ${OpenCV_LIBS})
+target_link_libraries(ct_visualizer_drone_visualizer ${OpenCV_LIBS} Qt5::Widgets)
 
 install(TARGETS
         ct_visualizer_trajectory_path_publisher

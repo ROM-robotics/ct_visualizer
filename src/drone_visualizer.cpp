@@ -1,10 +1,11 @@
 // Interactive ROS2 drone camera visualizer.
 //
-// On startup, this node shows an OpenCV "dropdown" selection UI (trackbars)
-// that lists every sensor_msgs/msg/Image topic currently visible on the ROS2
-// graph, so the user can pick a "front" and a "back" camera topic (e.g.
+// On startup, this node shows a small Qt dialog with two drop-down lists that
+// list every sensor_msgs/msg/Image topic currently visible on the ROS2 graph,
+// so the user can pick a "front" and a "back" camera topic (e.g.
 // /uav_1/camera/front/image and /uav_1/camera/back/image, bridged from
-// px4-autopilot through micro-XRCE-DDS). Once confirmed, it subscribes to
+// px4-autopilot through micro-XRCE-DDS). Pressing OK closes the dialog and the
+// node continues: it subscribes to
 // both image topics plus the matching uav_x PX4 telemetry topics, and shows
 // a single combined window: the "active" view (front by default) is shown
 // large, the other view is shown small as a picture-in-picture inset.
@@ -42,6 +43,17 @@
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/opencv.hpp>
 
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QPushButton>
+#include <QString>
+#include <QTimer>
+#include <QVBoxLayout>
+
 using sensor_msgs::msg::Image;
 using px4_msgs::msg::VehicleLocalPosition;
 using px4_msgs::msg::SensorGps;
@@ -50,7 +62,6 @@ using px4_msgs::msg::RadioStatus;
 
 namespace
 {
-constexpr const char * kSelectWindow = "Drone Visualizer - Select Camera Topics";
 constexpr const char * kMainWindow = "Drone Visualizer";
 constexpr const char * kDefaultFrontTopic = "/uav_1/camera/front/image";
 constexpr const char * kDefaultBackTopic = "/uav_1/camera/back/image";
@@ -84,10 +95,13 @@ struct TelemetrySnapshot
   bool have_gps = false;
   double latitude_deg = 0.0;
   double longitude_deg = 0.0;
+  int satellites = 0;
 
   bool have_battery = false;
   double battery_voltage_v = 0.0;
   double battery_remaining_pct = 0.0;
+  double battery_current_a = -1.0;   // negative = invalid in PX4
+  double battery_used_mah = -1.0;    // negative = invalid in PX4
 
   bool have_radio = false;
   int rssi = 0;
@@ -104,7 +118,11 @@ public:
     craft_name_ = this->get_parameter("craft_name").as_string();
 
     bool quest_vr_requested = false;
-    selectCameraTopicsViaUi(front_topic_, back_topic_, quest_vr_requested);
+    if (!selectCameraTopicsViaUi(front_topic_, back_topic_, quest_vr_requested)) {
+      RCLCPP_WARN(get_logger(), "Topic selection cancelled; shutting down.");
+      rclcpp::shutdown();
+      return;
+    }
 
 #ifndef USE_QUEST_VR
     if (quest_vr_requested) {
@@ -221,84 +239,84 @@ private:
     return "";
   }
 
-  void selectCameraTopicsViaUi(std::string & front_topic, std::string & back_topic, bool & use_quest_vr)
+  // Shows a small Qt dialog with two drop-down lists (front / back image topics),
+  // a USE_QUEST_VR checkbox (unchecked by default) and an OK button. Blocks until
+  // the dialog is closed; returns false if the user cancelled / closed it.
+  bool selectCameraTopicsViaUi(std::string & front_topic, std::string & back_topic, bool & use_quest_vr)
   {
     std::vector<std::string> topics = discoverImageTopicsWithRetry();
-    const int max_idx = std::max(0, static_cast<int>(topics.size()) - 1);
 
-    int front_idx = 0;
-    int back_idx = std::min(1, max_idx);
-    for (size_t i = 0; i < topics.size(); ++i) {
-      if (containsIgnoreCase(topics[i], "front")) front_idx = static_cast<int>(i);
-      if (containsIgnoreCase(topics[i], "back")) back_idx = static_cast<int>(i);
+    int qt_argc = 1;
+    char qt_arg0[] = "ct_visualizer_drone_visualizer";
+    char * qt_argv[] = {qt_arg0, nullptr};
+    QApplication app(qt_argc, qt_argv);
+
+    QDialog dialog;
+    dialog.setWindowTitle("Drone Visualizer - Select Camera Topics");
+    dialog.setMinimumWidth(520);
+
+    auto * front_combo = new QComboBox;
+    auto * back_combo = new QComboBox;
+    auto * quest_check = new QCheckBox("USE_QUEST_VR");
+    quest_check->setChecked(false);
+    auto * refresh_button = new QPushButton("Refresh topic list");
+    auto * buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+
+    auto * form = new QFormLayout;
+    form->addRow("Front camera topic:", front_combo);
+    form->addRow("Back camera topic:", back_combo);
+    auto * layout = new QVBoxLayout(&dialog);
+    layout->addLayout(form);
+    layout->addWidget(quest_check);
+    layout->addWidget(refresh_button);
+    layout->addWidget(buttons);
+
+    // Fills both combos from `topics`, preselecting the previous choice when it is
+    // still available, otherwise the first topic whose name contains front/back.
+    auto populate = [&](const QString & prev_front, const QString & prev_back) {
+      front_combo->clear();
+      back_combo->clear();
+      int front_idx = 0;
+      int back_idx = std::min<int>(1, static_cast<int>(topics.size()) - 1);
+      for (size_t i = 0; i < topics.size(); ++i) {
+        const QString name = QString::fromStdString(topics[i]);
+        front_combo->addItem(name);
+        back_combo->addItem(name);
+        const int idx = static_cast<int>(i);
+        if (prev_front.isEmpty() && containsIgnoreCase(topics[i], "front")) front_idx = idx;
+        if (prev_back.isEmpty() && containsIgnoreCase(topics[i], "back")) back_idx = idx;
+        if (name == prev_front) front_idx = idx;
+        if (name == prev_back) back_idx = idx;
+      }
+      front_combo->setCurrentIndex(front_idx);
+      back_combo->setCurrentIndex(std::max(0, back_idx));
+    };
+    populate("", "");
+
+    QObject::connect(refresh_button, &QPushButton::clicked, [&]() {
+      const QString prev_front = front_combo->currentText();
+      const QString prev_back = back_combo->currentText();
+      topics = discoverImageTopicsWithRetry();
+      populate(prev_front, prev_back);
+    });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    // Lets Ctrl-C / SIGTERM close the dialog; rclcpp's signal handler alone cannot stop Qt's event loop.
+    QTimer shutdown_poll;
+    QObject::connect(&shutdown_poll, &QTimer::timeout, [&]() {
+      if (!rclcpp::ok()) dialog.reject();
+    });
+    shutdown_poll.start(200);
+
+    if (dialog.exec() != QDialog::Accepted) {
+      return false;
     }
 
-    int quest_vr_flag = 0;  // default unchecked, as required
-
-    cv::namedWindow(kSelectWindow, cv::WINDOW_NORMAL);
-    cv::resizeWindow(kSelectWindow, 820, 520);
-    cv::createTrackbar("Front Topic", kSelectWindow, &front_idx, max_idx);
-    cv::createTrackbar("Back Topic", kSelectWindow, &back_idx, max_idx);
-    cv::createTrackbar("USE_QUEST_VR 0=off 1=on", kSelectWindow, &quest_vr_flag, 1);
-    cv::setTrackbarPos("USE_QUEST_VR 0=off 1=on", kSelectWindow, 0);
-
-    bool confirmed = false;
-    bool window_seen_visible = false;  // guards against a false "closed" read before the WM maps the window
-    while (rclcpp::ok() && !confirmed) {
-      cv::Mat canvas(520, 820, CV_8UC3, cv::Scalar(25, 25, 25));
-      cv::putText(canvas, "Select the FRONT / BACK camera topics to subscribe to", {20, 30},
-        cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(255, 255, 255), 2);
-      cv::putText(canvas,
-        "Use the trackbars above. ENTER/S = confirm, R = refresh topic list, ESC = use current selection",
-        {20, 55}, cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(200, 200, 200), 1);
-
-      int y = 95;
-      for (size_t i = 0; i < topics.size() && y <= 480; ++i, y += 24) {
-        cv::Scalar color(180, 180, 180);
-        std::string tag;
-        if (static_cast<int>(i) == front_idx && static_cast<int>(i) == back_idx) {
-          color = cv::Scalar(0, 165, 255);
-          tag = "  [FRONT + BACK]";
-        } else if (static_cast<int>(i) == front_idx) {
-          color = cv::Scalar(0, 220, 0);
-          tag = "  [FRONT]";
-        } else if (static_cast<int>(i) == back_idx) {
-          color = cv::Scalar(0, 220, 255);
-          tag = "  [BACK]";
-        }
-        cv::putText(canvas, std::to_string(i) + ": " + topics[i] + tag, {20, y},
-          cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
-      }
-
-      cv::imshow(kSelectWindow, canvas);
-      const int key = cv::waitKey(30);
-      if (key == 13 || key == 's' || key == 'S') {
-        confirmed = true;
-      } else if (key == 'r' || key == 'R') {
-        topics = discoverImageTopicsWithRetry();
-        const int new_max = std::max(0, static_cast<int>(topics.size()) - 1);
-        cv::setTrackbarMax("Front Topic", kSelectWindow, new_max);
-        cv::setTrackbarMax("Back Topic", kSelectWindow, new_max);
-        front_idx = std::min(front_idx, new_max);
-        back_idx = std::min(back_idx, new_max);
-      } else if (key == 27) {
-        confirmed = true;  // use whatever is currently highlighted
-      }
-      const double visible = cv::getWindowProperty(kSelectWindow, cv::WND_PROP_VISIBLE);
-      if (visible >= 1) {
-        window_seen_visible = true;
-      } else if (window_seen_visible) {
-        confirmed = true;  // user actually closed the window (e.g. via the X button)
-      }
-    }
-
-    const int clamped_front = std::clamp(front_idx, 0, max_idx);
-    const int clamped_back = std::clamp(back_idx, 0, max_idx);
-    front_topic = topics.empty() ? kDefaultFrontTopic : topics[static_cast<size_t>(clamped_front)];
-    back_topic = topics.empty() ? kDefaultBackTopic : topics[static_cast<size_t>(clamped_back)];
-    use_quest_vr = cv::getTrackbarPos("USE_QUEST_VR 0=off 1=on", kSelectWindow) != 0;
-
-    cv::destroyWindow(kSelectWindow);
+    front_topic = front_combo->currentText().toStdString();
+    back_topic = back_combo->currentText().toStdString();
+    use_quest_vr = quest_check->isChecked();
+    return true;
   }
 
   // ---- Subscription callbacks ----------------------------------------------------------
@@ -333,6 +351,7 @@ private:
     std::lock_guard<std::mutex> lock(telemetry_mutex_);
     telemetry_.latitude_deg = msg->latitude_deg;
     telemetry_.longitude_deg = msg->longitude_deg;
+    telemetry_.satellites = msg->satellites_used;
     telemetry_.have_gps = true;
   }
 
@@ -341,6 +360,8 @@ private:
     std::lock_guard<std::mutex> lock(telemetry_mutex_);
     telemetry_.battery_voltage_v = msg->voltage_v;
     telemetry_.battery_remaining_pct = msg->remaining * 100.0;
+    telemetry_.battery_current_a = msg->current_a;
+    telemetry_.battery_used_mah = msg->discharged_mah;
     telemetry_.have_battery = true;
   }
 
@@ -445,17 +466,49 @@ private:
       inset_view_rect_ = inset_rect;
     }
 
-    cv::putText(canvas, (front_is_active ? "FRONT" : "BACK") + std::string(" [ACTIVE]"),
-      {20, canvas.rows - 20}, cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
+    drawOsdText(canvas, (front_is_active ? "FRONT" : "BACK") + std::string(" [ACTIVE]  ") + active_topic,
+      {canvas.cols / 2 - 230, 30}, 0.6);
 
-    drawOsdOverlay(canvas, active_topic);
+    drawOsdOverlay(canvas);
     return canvas;
   }
 
-  // Draws the FPV OSD telemetry overlay on the active view, following the
-  // same categories as fpv_drone_osd_telemetry_categorization.md: speed,
-  // GPS location, altitude/distance/navigation, battery, and signal quality.
-  void drawOsdOverlay(cv::Mat & canvas, const std::string & active_topic)
+  // White OSD text with a dark outline so it stays readable on any video background.
+  static void drawOsdText(cv::Mat & canvas, const std::string & text, cv::Point org, double scale)
+  {
+    cv::putText(canvas, text, org, cv::FONT_HERSHEY_DUPLEX, scale, cv::Scalar(0, 0, 0), 4, cv::LINE_AA);
+    cv::putText(canvas, text, org, cv::FONT_HERSHEY_DUPLEX, scale, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+  }
+
+  static void drawOsdLine(cv::Mat & canvas, cv::Point a, cv::Point b, int thickness = 2)
+  {
+    cv::line(canvas, a, b, cv::Scalar(0, 0, 0), thickness + 2, cv::LINE_AA);
+    cv::line(canvas, a, b, cv::Scalar(255, 255, 255), thickness, cv::LINE_AA);
+  }
+
+  static void drawSatelliteIcon(cv::Mat & canvas, cv::Point c)
+  {
+    drawOsdLine(canvas, {c.x - 16, c.y + 8}, {c.x - 4, c.y - 4});  // left solar panel
+    drawOsdLine(canvas, {c.x + 4, c.y + 4}, {c.x + 16, c.y - 8});  // right solar panel
+    drawOsdLine(canvas, {c.x - 6, c.y + 6}, {c.x + 6, c.y - 6}, 6);  // body
+    drawOsdLine(canvas, {c.x, c.y + 10}, {c.x + 8, c.y + 14}, 1);   // antenna
+  }
+
+  static void drawGaugeIcon(cv::Mat & canvas, cv::Point c)
+  {
+    cv::ellipse(canvas, c, {18, 18}, 0, 180, 360, cv::Scalar(0, 0, 0), 5, cv::LINE_AA);
+    cv::ellipse(canvas, c, {18, 18}, 0, 180, 360, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+    drawOsdLine(canvas, c, {c.x + 10, c.y - 12}, 2);
+  }
+
+  // Draws the FPV OSD telemetry overlay on the active view, laid out like a real
+  // FPV goggle OSD (see src/example/basic.png and detail.png):
+  //   top-left    satellites          top-right  link quality (RSSI)
+  //   centre      speed + gauge icon
+  //   bottom row  battery V | craft name | consumed mAh | current A
+  //   above that  LAT/LON (left)  |  HOME dist, heading, ALT (right)
+  // The right edge is kept clear of the picture-in-picture inset.
+  void drawOsdOverlay(cv::Mat & canvas)
   {
     TelemetrySnapshot t;
     {
@@ -463,40 +516,41 @@ private:
       t = telemetry_;
     }
 
-    std::vector<std::string> lines;
-    lines.push_back("CRAFT: " + craft_name_ + "   SRC: " + active_topic);
-    lines.push_back("SPEED: " + (t.have_local_position ? formatFixed(t.speed_kmh, 1) : "N/A") + " km/h");
-    lines.push_back(
-      "ALT: " + (t.have_local_position ? formatFixed(t.altitude_m, 1) : "N/A") + " m" +
-      "   HOME DIST: " + (t.have_local_position ? formatFixed(t.home_distance_m, 1) : "N/A") + " m" +
-      "   HDG: " + (t.have_local_position ? formatFixed(t.heading_deg, 0) : "N/A") + " deg");
-    lines.push_back(
-      "LAT: " + (t.have_gps ? formatFixed(t.latitude_deg, 7) : "N/A") +
-      "   LON: " + (t.have_gps ? formatFixed(t.longitude_deg, 7) : "N/A"));
-    lines.push_back(
-      "BATTERY: " + (t.have_battery ? formatFixed(t.battery_voltage_v, 2) : "N/A") + " V" +
-      "   " + (t.have_battery ? formatFixed(t.battery_remaining_pct, 0) : "N/A") + " %");
-    lines.push_back(
-      "SIGNAL (RSSI): " + (t.have_radio ? std::to_string(t.rssi) : "N/A") +
-      "   REMOTE: " + (t.have_radio ? std::to_string(t.remote_rssi) : "N/A"));
+    const std::string na = "--";
+    const auto fixed = [&](bool have, double v, int prec) { return have ? formatFixed(v, prec) : na; };
+    const int w = canvas.cols;
+    const int h = canvas.rows;
+    const double big = 0.9;
 
-    const int box_w = 460;
-    const int line_h = 24;
-    const int box_h = static_cast<int>(lines.size()) * line_h + 20;
-    cv::Rect box(20, 50, box_w, box_h);
-    box &= cv::Rect(0, 0, canvas.cols, canvas.rows);
+    // Top-left: satellite count.
+    drawSatelliteIcon(canvas, {45, 110});
+    drawOsdText(canvas, t.have_gps ? std::to_string(t.satellites) : na, {85, 120}, big);
 
-    cv::Mat overlay = canvas.clone();
-    cv::rectangle(overlay, box, cv::Scalar(0, 0, 0), cv::FILLED);
-    cv::addWeighted(overlay, 0.55, canvas, 0.45, 0, canvas);
-    cv::rectangle(canvas, box, cv::Scalar(0, 200, 0), 1);
+    // Top-right: radio link quality.
+    drawOsdText(canvas, "RSSI " + (t.have_radio ? std::to_string(t.rssi) : na), {w - 200, 110}, big);
+    drawOsdText(canvas, "RMT  " + (t.have_radio ? std::to_string(t.remote_rssi) : na), {w - 200, 145}, big);
 
-    int y = box.y + 22;
-    for (const auto & line : lines) {
-      cv::putText(canvas, line, {box.x + 12, y}, cv::FONT_HERSHEY_SIMPLEX, 0.5,
-        cv::Scalar(0, 255, 0), 1, cv::LINE_AA);
-      y += line_h;
-    }
+    // Centre: ground speed with gauge icon.
+    drawGaugeIcon(canvas, {w / 2 - 110, h / 2 + 90});
+    drawOsdText(canvas, fixed(t.have_local_position, t.speed_kmh, 0) + " km/h", {w / 2 - 70, h / 2 + 100}, 1.2);
+
+    // Second row from the bottom: position, home distance / heading, altitude.
+    const int row2 = h - 75;
+    drawOsdText(canvas, "LAT " + fixed(t.have_gps, t.latitude_deg, 7), {30, row2 - 35}, big);
+    drawOsdText(canvas, "LON " + fixed(t.have_gps, t.longitude_deg, 7), {30, row2}, big);
+    drawOsdText(canvas, "HOME " + fixed(t.have_local_position, t.home_distance_m, 0) + "m   HDG " +
+      fixed(t.have_local_position, t.heading_deg, 0), {480, row2 - 35}, big);
+    drawOsdText(canvas, "ALT " + fixed(t.have_local_position, t.altitude_m, 1) + " m", {690, row2}, big);
+
+    // Bottom row: battery, craft name, consumption, current.
+    const int row1 = h - 25;
+    drawOsdText(canvas, fixed(t.have_battery, t.battery_voltage_v, 2) + "V", {30, row1}, big);
+    drawOsdText(canvas, fixed(t.have_battery, t.battery_remaining_pct, 0) + "%", {190, row1}, big);
+    drawOsdText(canvas, craft_name_, {330, row1}, big);
+    drawOsdText(canvas, (t.have_battery && t.battery_used_mah >= 0 ? formatFixed(t.battery_used_mah, 0) : na) + "mAh",
+      {560, row1}, big);
+    drawOsdText(canvas, (t.have_battery && t.battery_current_a >= 0 ? formatFixed(t.battery_current_a, 1) : na) + "A",
+      {790, row1}, big);
   }
 
   static void mouseCallbackThunk(int event, int x, int y, int /*flags*/, void * userdata)
